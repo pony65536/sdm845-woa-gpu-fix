@@ -10,9 +10,12 @@
       2. Binds UserModeDriverNameX64 and (by default) ARM64 UserModeDriverName,
          InstalledDisplayDrivers, and GpuStatisticsDriverName to the unified ARM64X UMDs.
       3. Creates sysmain_nowarp.sdb in C:\Windows\AppPatch (removing Adreno 630 from
-         Microsoft's x64-on-ARM64 System WARP blocklist) and points SdbUpdates\sysmain.sdb at it.
-      4. Registers scheduled task \SDM845-X64-GPU-Fix\KeepSdbOverride so Windows maintenance
-         never silently reverts SdbUpdates\sysmain.sdb back to WARP.
+         Microsoft's x64-on-ARM64 System WARP blocklist), points SdbUpdates\sysmain.sdb
+         at it, and (for Win11 26H2+ where dxgi.dll reads sysmain.sdb directly) unlinks
+         the AppPatch\sysmain.sdb hardlink and writes a patched copy while keeping the
+         WinSxS file and TrustedInstaller ACL intact.
+      4. Registers scheduled task \SDM845-X64-GPU-Fix\KeepSdbOverride so Windows
+         maintenance or cumulative updates never silently revert x64 rendering to WARP.
       5. Sets GraphicsDrivers\TdrDelay = 8 (DWord) to prevent premature 2s TDR GPU resets.
 
 .PARAMETER UmdDir
@@ -75,31 +78,42 @@ function Test-Arm64XBinary {
     return $false
 }
 
-function Find-PatternBytes {
-    param(
-        [byte[]]$Haystack,
-        [byte[]]$Needle
-    )
-    $positions = New-Object System.Collections.Generic.List[int]
-    $first = $Needle[0]
-    $limit = $Haystack.Length - $Needle.Length
-    $pos = 0
-    while ($pos -le $limit) {
-        $idx = [Array]::IndexOf($Haystack, $first, $pos)
-        if ($idx -lt 0 -or $idx -gt $limit) { break }
-        $match = $true
-        for ($j = 1; $j -lt $Needle.Length; $j++) {
-            if ($Haystack[$idx + $j] -ne $Needle[$j]) {
-                $match = $false
-                break
-            }
-        }
-        if ($match) {
-            $positions.Add($idx)
-        }
-        $pos = $idx + 1
+function Invoke-PatchAdrenoWarpBlock {
+    param([byte[]]$Bytes)
+    $str = [System.Text.Encoding]::Unicode.GetString($Bytes)
+    $needleStr = 'DXG:PCI_VEN_4D4F4351&DEV_45373230'
+    $replBytes = [System.Text.Encoding]::Unicode.GetBytes('DXG:PCI_VEN_4D4F4351&DEV_45373239')
+    $count = 0
+    $searchFrom = 0
+    while ($searchFrom -le ($str.Length - $needleStr.Length)) {
+        $charIdx = $str.IndexOf($needleStr, $searchFrom, [System.StringComparison]::Ordinal)
+        if ($charIdx -lt 0) { break }
+        [Array]::Copy($replBytes, 0, $Bytes, $charIdx * 2, $replBytes.Length)
+        $count++
+        $searchFrom = $charIdx + $needleStr.Length
     }
-    return $positions
+    return $count
+}
+
+function Write-UnlinkedSystemSdb {
+    param(
+        [Parameter(Mandatory)][string]$TargetPath,
+        [Parameter(Mandatory)][byte[]]$PatchedBytes,
+        [string]$OrigSddl
+    )
+    if (-not $OrigSddl) {
+        $OrigSddl = (Get-Acl -Path $TargetPath).Sddl
+    }
+    & takeown.exe /F $TargetPath /A | Out-Null
+    & icacls.exe $TargetPath /grant 'Administrators:F' | Out-Null
+    # Unlink before writing so the WinSxS hardlink target remains untouched for SFC/CBS.
+    Remove-Item -Path $TargetPath -Force
+    [System.IO.File]::WriteAllBytes($TargetPath, $PatchedBytes)
+    if ($OrigSddl) {
+        $acl = Get-Acl -Path $TargetPath
+        $acl.SetSecurityDescriptorSddlForm($OrigSddl)
+        Set-Acl -Path $TargetPath -AclObject $acl
+    }
 }
 
 function Get-RegSnapshot {
@@ -167,6 +181,9 @@ $origSdbVal = if (Test-Path $sdbUpdatesKey) {
 $mergeTask = Get-ScheduledTask -TaskPath '\Microsoft\Windows\Application Experience\' -TaskName 'SdbinstMergeDbTask' -ErrorAction SilentlyContinue
 $origMergeTaskState = if ($mergeTask) { $mergeTask.State.ToString() } else { $null }
 
+$appPatchSysmain = Join-Path $env:SystemRoot 'AppPatch\sysmain.sdb'
+$origSysmainSddl = if (Test-Path $appPatchSysmain) { (Get-Acl -Path $appPatchSysmain).Sddl } else { $null }
+
 $manifest = [ordered]@{
     Timestamp            = $stamp
     DisplaySubKey        = $targetKey.PSChildName
@@ -181,6 +198,7 @@ $manifest = [ordered]@{
     OriginalTdrDelay     = $snapTdr
     OriginalSdbValue     = $origSdbVal
     OriginalMergeTask    = $origMergeTaskState
+    OriginalSysmainSddl  = $origSysmainSddl
     SdbPatchedFile       = 'C:\Windows\AppPatch\sysmain_nowarp.sdb'
 }
 $manifestJson = $manifest | ConvertTo-Json -Depth 5
@@ -299,16 +317,11 @@ if (-not (Test-Path $srcSdb)) {
 }
 
 $sdbBytes = [System.IO.File]::ReadAllBytes($srcSdb)
-$oldBytes = [System.Text.Encoding]::Unicode.GetBytes('DXG:PCI_VEN_4D4F4351&DEV_45373230')
-$newBytes = [System.Text.Encoding]::Unicode.GetBytes('DXG:PCI_VEN_4D4F4351&DEV_45373239')
-$hits = Find-PatternBytes -Haystack $sdbBytes -Needle $oldBytes
+$hitCount = Invoke-PatchAdrenoWarpBlock -Bytes $sdbBytes
 
-if ($hits.Count -eq 0) {
-    Write-Warning 'Pattern DXG:PCI_VEN_4D4F4351&DEV_45373230 was not found in sysmain.sdb. This Windows build may not block Adreno 630; skipping SDB override.'
+if ($hitCount -eq 0) {
+    Write-Host '[5/6] Adreno 630 WARP blocklist entry is already absent from sysmain.sdb.'
 } else {
-    foreach ($pos in $hits) {
-        [Array]::Copy($newBytes, 0, $sdbBytes, $pos, $newBytes.Length)
-    }
     [System.IO.File]::WriteAllBytes($dstSdb, $sdbBytes)
 
     if (-not (Test-Path $sdbUpdatesKey)) {
@@ -328,7 +341,25 @@ if ($hits.Count -eq 0) {
             Write-Host '  Note: SdbinstMergeDbTask is SYSTEM-protected (KeepSdbOverride task will guard SdbUpdates\sysmain.sdb).'
         }
     }
-    Write-Host "[5/6] Patched $($hits.Count) Adreno 630 WARP blocklist entry -> $dstSdb (original sysmain.sdb untouched)"
+    Write-Host "[5/6] Patched $hitCount Adreno 630 WARP blocklist entry -> $dstSdb"
+}
+
+# Also patch C:\Windows\AppPatch\sysmain.sdb directly (Win11 26H2+ dxgi.dll reads sysmain.sdb
+# without honoring SdbUpdates\sysmain.sdb). Unlink hardlink first to preserve WinSxS integrity.
+if (Test-Path $appPatchSysmain) {
+    $liveBytes = [System.IO.File]::ReadAllBytes($appPatchSysmain)
+    $liveHits = Invoke-PatchAdrenoWarpBlock -Bytes $liveBytes
+    if ($liveHits -gt 0) {
+        $origSysmainBak = Join-Path $stateRoot 'sysmain.orig.sdb'
+        if (-not (Test-Path $origSysmainBak)) {
+            Copy-Item -Path $appPatchSysmain -Destination $origSysmainBak -Force
+        }
+        Copy-Item -Path $appPatchSysmain -Destination (Join-Path $stateRoot 'sysmain.latest.orig.sdb') -Force
+        Write-UnlinkedSystemSdb -TargetPath $appPatchSysmain -PatchedBytes $liveBytes -OrigSddl $origSysmainSddl
+        Write-Host "      Unlinked & patched $appPatchSysmain ($liveHits entry; WinSxS hardlink untouched)"
+    } else {
+        Write-Host "      $appPatchSysmain already clean (no Adreno 630 WARP blocklist entry)"
+    }
 }
 
 # 6. Register scheduled task \SDM845-X64-GPU-Fix\KeepSdbOverride

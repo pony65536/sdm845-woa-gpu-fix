@@ -71,6 +71,25 @@ if (-not $KeepSdbOnly -and (Test-Path $dstSdb)) {
     Write-Host "      Deleted $dstSdb"
 }
 
+$liveSysmain = Join-Path $env:SystemRoot 'AppPatch\sysmain.sdb'
+$origSysmainBak = Join-Path $stateRoot 'sysmain.orig.sdb'
+if (-not (Test-Path $origSysmainBak)) {
+    $origSysmainBak = Join-Path $stateRoot 'sysmain.latest.orig.sdb'
+}
+if (-not $KeepSdbOnly -and (Test-Path $origSysmainBak) -and (Test-Path $liveSysmain)) {
+    $curSddl = if ($m -and $m.PSObject.Properties['OriginalSysmainSddl'] -and $m.OriginalSysmainSddl) { $m.OriginalSysmainSddl } else { (Get-Acl -Path $liveSysmain).Sddl }
+    & takeown.exe /F $liveSysmain /A | Out-Null
+    & icacls.exe $liveSysmain /grant 'Administrators:F' | Out-Null
+    Remove-Item -Path $liveSysmain -Force
+    Copy-Item -Path $origSysmainBak -Destination $liveSysmain -Force
+    if ($curSddl) {
+        $acl = Get-Acl -Path $liveSysmain
+        $acl.SetSecurityDescriptorSddlForm($curSddl)
+        Set-Acl -Path $liveSysmain -AclObject $acl
+    }
+    Write-Host "      Restored $liveSysmain from $origSysmainBak"
+}
+
 $mergeTask = Get-ScheduledTask -TaskPath '\Microsoft\Windows\Application Experience\' -TaskName 'SdbinstMergeDbTask' -ErrorAction SilentlyContinue
 if ($mergeTask -and $mergeTask.State -eq 'Disabled') {
     if (-not $m -or -not $m.PSObject.Properties['OriginalMergeTask'] -or $m.OriginalMergeTask -ne 'Disabled') {

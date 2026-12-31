@@ -101,31 +101,39 @@ try {
     Write-Host '  [INFO] Inspecting dwm.exe modules requires an elevated PowerShell prompt.' -ForegroundColor Yellow
 }
 
-Write-Host "`n=== 5. AppCompat SdbUpdates & Persistence Task ===" -ForegroundColor Cyan
+Write-Host "`n=== 5. AppCompat SdbUpdates, sysmain.sdb (26H2+) & Persistence Task ===" -ForegroundColor Cyan
 $sdbUpdatesKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\SdbUpdates'
 $override = (Get-ItemProperty -Path $sdbUpdatesKey -Name 'sysmain.sdb' -ErrorAction SilentlyContinue).'sysmain.sdb'
 if ($override -eq 'sysmain_nowarp.sdb') {
     Write-Host "  [OK]   SdbUpdates\sysmain.sdb = '$override'"
 } else {
-    Write-Host "  [FAIL] SdbUpdates\sysmain.sdb = '$override' (expected 'sysmain_nowarp.sdb'; run install.ps1)" -ForegroundColor Red
+    Write-Host "  [WARN] SdbUpdates\sysmain.sdb = '$override' (expected 'sysmain_nowarp.sdb')" -ForegroundColor Yellow
 }
 
 $keepTask = Get-ScheduledTask -TaskPath '\SDM845-X64-GPU-Fix\' -TaskName 'KeepSdbOverride' -ErrorAction SilentlyContinue
 if ($keepTask) {
-    Write-Host "  [OK]   KeepSdbOverride Task   = $($keepTask.State)"
+    $keepInfo = $keepTask | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue
+    Write-Host "  [OK]   KeepSdbOverride Task   = $($keepTask.State) (LastResult=$($keepInfo.LastTaskResult))"
 } else {
     Write-Host '  [WARN] KeepSdbOverride Task   = <NOT INSTALLED>' -ForegroundColor Yellow
 }
 
-$patchedSdb = Join-Path $env:SystemRoot 'AppPatch\sysmain_nowarp.sdb'
-if (Test-Path $patchedSdb) {
-    $raw = [System.IO.File]::ReadAllBytes($patchedSdb)
-    $str = [System.Text.Encoding]::Unicode.GetString($raw)
-    $stillBlocked = $str.Contains('DXG:PCI_VEN_4D4F4351&DEV_45373230')
-    $status = if ($stillBlocked) { 'STILL CONTAINS Adreno 630 block!' } else { 'CLEAN (Adreno 630 unblocked)' }
-    Write-Host "  Patched sysmain_nowarp       = Present ($($raw.Length) bytes) -> $status"
-} else {
-    Write-Host '  Patched sysmain_nowarp       = MISSING' -ForegroundColor Red
+foreach ($sdbInfo in @(
+    @{ Label = 'Patched sysmain_nowarp       '; Path = (Join-Path $env:SystemRoot 'AppPatch\sysmain_nowarp.sdb'); Required = $true },
+    @{ Label = 'Active AppPatch\sysmain.sdb  '; Path = (Join-Path $env:SystemRoot 'AppPatch\sysmain.sdb'); Required = $true }
+)) {
+    if (Test-Path $sdbInfo.Path) {
+        $raw = [System.IO.File]::ReadAllBytes($sdbInfo.Path)
+        $str = [System.Text.Encoding]::Unicode.GetString($raw)
+        $stillBlocked = $str.IndexOf('DXG:PCI_VEN_4D4F4351&DEV_45373230', [System.StringComparison]::Ordinal) -ge 0
+        if ($stillBlocked) {
+            Write-Host ("  [FAIL] {0} = Present ({1} bytes) -> STILL CONTAINS Adreno 630 WARP block!" -f $sdbInfo.Label, $raw.Length) -ForegroundColor Red
+        } else {
+            Write-Host ("  [OK]   {0} = Present ({1} bytes) -> CLEAN (Adreno 630 unblocked)" -f $sdbInfo.Label, $raw.Length)
+        }
+    } else {
+        Write-Host ("  [MISS] {0} = MISSING" -f $sdbInfo.Label) -ForegroundColor Red
+    }
 }
 
 # 6. Optionally run x64 live GPU verification test

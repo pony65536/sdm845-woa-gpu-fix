@@ -10,7 +10,7 @@
 
 | 问题 | 修复措施 | 效果 |
 |---|---|---|
-| Win11 ARM64 的 `sysmain.sdb` 将 Adreno 630 列入 x64 WARP 黑名单，且系统维护任务会定时重置 `SdbUpdates` | 生成无损副本 `C:\Windows\AppPatch\sysmain_nowarp.sdb` 移除拦截，注册 `\SDM845-X64-GPU-Fix\KeepSdbOverride` 定时守护任务 | x64 游戏/应用稳定走 Adreno 630 硬件渲染（D3D11 / D3D12），不再退化成纯 CPU 软件 WARP |
+| Win11 ARM64 的 `sysmain.sdb` 将 Adreno 630 列入 x64 WARP 黑名单；且 26H2 新版 `dxgi.dll` 直接读取 `AppPatch\sysmain.sdb`，不再走 `SdbUpdates` 重定向 | 生成 `sysmain_nowarp.sdb` 并配置 `SdbUpdates`；同时先解除 `AppPatch\sysmain.sdb` 的 WinSxS 硬链接再写入去黑名单副本（不改 WinSxS 源文件并还原 TrustedInstaller 权限），由 `\SDM845-X64-GPU-Fix\KeepSdbOverride` 定时防回退 | x64 游戏/应用在 23H2–26H2 上稳定走 Adreno 630 硬件渲染（D3D11 / D3D12），不再退化成纯 CPU 软件 WARP |
 | 保留 `23.18` 稳定内核同时只替换旧 UMD 或只改 x64，容易造成版本混用，且重着色器触发 Win 默认 2 秒 TDR 重置 | 默认同步统一 ARM64 与 x64 UMD 至 **`27.20.1680.0` ARM64X**（编译器 `DX15.03.13`），并设置 `GraphicsDrivers\TdrDelay = 8` | DWM、ARM64 与 x64 进程共用统一 `27.20.1680.0` 用户态驱动，复杂着色器不再 2 秒 TDR 黑屏重启 |
 
 ---
